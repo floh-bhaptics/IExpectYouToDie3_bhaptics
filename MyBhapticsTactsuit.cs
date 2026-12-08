@@ -145,12 +145,10 @@ namespace MyBhapticsTactsuit
             PlayEvent(key, 1f, 1f, xzAngle, yShift);
         }
 
-        // Same pattern names as the IEYTD2 mod: Recoil_L/R on the arm, RecoilVest_L/R on the vest
+        // One event per hand: arm and vest are both part of Recoil_L / Recoil_R in the portal
         public void GunRecoil(bool isRightHand, float intensity = 1.0f)
         {
-            string postfix = isRightHand ? "_R" : "_L";
-            PlayEvent("Recoil" + postfix, intensity, 1.0f, 0f, 0f);
-            PlayEvent("RecoilVest" + postfix, intensity, 1.0f, 0f, 0f);
+            PlayEvent(isRightHand ? "Recoil_R" : "Recoil_L", intensity, 1.0f, 0f, 0f);
         }
 
         public void StartHeartBeat()
