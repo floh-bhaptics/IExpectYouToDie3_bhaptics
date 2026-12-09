@@ -30,7 +30,7 @@ namespace IExpectYouToDie3_bhaptics
 {
     public class IExpectYouToDie3_bhaptics : MelonMod
     {
-        public const string ModVersion = "0.1.0";
+        public const string ModVersion = "1.0.0";
 
         public static TactsuitVR tactsuitVr;
 
@@ -63,10 +63,24 @@ namespace IExpectYouToDie3_bhaptics
             public DateTime nextPulse = DateTime.MinValue;
             public bool heartbeat;
         }
-        // Gas that kills slower than this (e.g. HOT_PoisonGas, a ~5 minute timer) builds up slowly instead of playing nonstop
+        // Damage that kills slower than this (HOT_PoisonGas ~5 min, VOL_TKSplit 80 s, SEA_Drowning 35 s) builds up slowly instead of playing nonstop
         private const float LongDamageSeconds = 20f;
         private const float HeartbeatLastSeconds = 60f;
-        private const double MaxGasPulsePauseSeconds = 10.0;
+        private const double MaxPulsePauseSeconds = 10.0;
+
+        // Effect played nonstop while a damage of this category is active
+        private static readonly Dictionary<string, string> continuousEffects = new Dictionary<string, string>
+        {
+            { "Gas", "GasDeath" }, { "Fire", "FlameThrower" }, { "Kinesium", "Kinesium" }, { "Drill", "Drill" }
+        };
+        // Effect played once when a damage of this category is added
+        private static readonly Dictionary<string, string> oneShotEffects = new Dictionary<string, string>
+        {
+            { "Electrocution", "Electrocution" }, { "Blunt", "AxeHit" }, { "Stab", "Stab" }, { "HeadHit", "HeadHit" }, { "Crash", "Crash" }
+        };
+
+        // Explosion hits can come from OnExplosionDamage and/or AddDamage - only play once
+        private static DateTime lastPlayerExplosion = DateTime.MinValue;
         private static readonly Dictionary<string, ActiveDamage> activeDamages = new Dictionary<string, ActiveDamage>();
         private static Player player = null;
         private static DateTime nextDamageCheck = DateTime.MinValue;
@@ -468,10 +482,22 @@ namespace IExpectYouToDie3_bhaptics
             public static void Postfix(Player __instance, Explosive explosive)
             {
                 player = __instance;
-                playerHitByExplosion = true;
-                LogHook($"Player hit by explosion '{NameOf(explosive)}'");
-                tactsuitVr.PlaybackHaptics("ExplosionFace");
+                PlayerExplosionHit($"explosion '{NameOf(explosive)}'");
             }
+        }
+
+        private static void PlayerExplosionHit(string source)
+        {
+            playerHitByExplosion = true;
+            DateTime now = DateTime.UtcNow;
+            if ((now - lastPlayerExplosion).TotalSeconds < 1.0)
+            {
+                LogHook($"Player hit by {source} (already played)");
+                return;
+            }
+            lastPlayerExplosion = now;
+            LogHook($"Player hit by {source}");
+            tactsuitVr.PlaybackHaptics("ExplosionFace");
         }
 
         [HarmonyPatch(typeof(Player), "OnLaserImpact")]
@@ -539,15 +565,23 @@ namespace IExpectYouToDie3_bhaptics
         private static string DamageCategory(DamageData data)
         {
             string text = (data.name + " " + SafeFallbackText(data)).ToLower();
-            // these come with their own impact hooks (OnExplosionDamage, OnShotImpact, OnPenetratorImpact, OnLaserImpact)
+            // Order matters: "Blown up by Destabilized Kinesium" is an explosion, "Burned by Lasers" a laser, etc.
+            // Explosion and Laser also have impact hooks (OnExplosionDamage, OnLaserImpact); AddDamage is the fallback for scripted deaths.
             if (ContainsAny(text, "explo", "tnt", "grenade", "bomb", "blown")) return "Explosion";
             if (ContainsAny(text, "laser")) return "Laser";
+            // handled by OnShotImpact / OnPenetratorImpact
             if (ContainsAny(text, "shot", "shoot", "bullet", "dart", "arrow", "penetrat")) return "Impact";
-            // continuous effects
+            // continuous effects ("kineisum" is the game's own typo)
+            if (ContainsAny(text, "implant", "kineisum", "kinesium_minor", "kinesium damage", "tksplit")) return "Kinesium";
             if (ContainsAny(text, "gas", "suffoc", "poison", "toxic", "drown", "underwater", "choke")) return "Gas";
-            if (ContainsAny(text, "fire", "flame", "burn", "lava", "magma", "heat")) return "Fire";
+            if (ContainsAny(text, "fire", "flame", "burn", "lava", "magma", "heat", "roast")) return "Fire";
+            if (ContainsAny(text, "drill", "shred")) return "Drill";
+            // one-shot effects
             if (ContainsAny(text, "electr", "shock", "zap")) return "Electrocution";
-            if (ContainsAny(text, "pendulum", "blade", "axe", "saw", "impale", "stab", "crush")) return "Blunt";
+            if (ContainsAny(text, "bludgeon", "knocked out", "wrench", "tire iron", "tireiron")) return "HeadHit";
+            if (ContainsAny(text, "stab", "knife", "glass", "impale")) return "Stab";
+            if (ContainsAny(text, "collid", "collision", "crash", "collaps", "eject", "barrel")) return "Crash";
+            if (ContainsAny(text, "pendulum", "blade", "axe", "saw", "crush")) return "Blunt";
             return "Unknown";
         }
 
@@ -569,26 +603,31 @@ namespace IExpectYouToDie3_bhaptics
                 activeDamages[name] = damage;
                 LogHook($"Damage added: '{name}' ('{SafeFallbackText(damageData)}', haptics '{NameOf(damageData.DamageHapticsData)}', time to death {timeToDeath:0.#} s) -> category {category}");
 
-                switch (category)
+                if (oneShotEffects.TryGetValue(category, out string oneShot))
                 {
-                    case "Gas":
-                        if (timeToDeath <= LongDamageSeconds)
-                        {
-                            damage.heartbeat = true;
-                            tactsuitVr.StartHeartBeat();
-                        }
-                        else LogHook($"Long gas damage '{name}': building up over {timeToDeath:0} s");
-                        break;
-                    case "Electrocution":
-                        tactsuitVr.PlaybackHaptics("Electrocution");
-                        break;
-                    case "Blunt":
-                        tactsuitVr.PlaybackHaptics("AxeHit");
-                        break;
-                    case "Unknown":
-                        MelonLogger.Msg($"Unknown damage type: '{name}' ('{SafeFallbackText(damageData)}')");
-                        break;
+                    tactsuitVr.PlaybackHaptics(oneShot);
                 }
+                else if (continuousEffects.ContainsKey(category))
+                {
+                    if (timeToDeath > LongDamageSeconds) LogHook($"Long damage '{name}': building up over {timeToDeath:0} s");
+                    else if (category == "Gas")
+                    {
+                        damage.heartbeat = true;
+                        tactsuitVr.StartHeartBeat();
+                    }
+                }
+                else switch (category)
+                    {
+                        case "Explosion":
+                            PlayerExplosionHit($"explosion damage '{name}'");
+                            break;
+                        case "Laser":
+                            PlayIfNotPlaying("HitByLaser");
+                            break;
+                        case "Unknown":
+                            MelonLogger.Msg($"Unknown damage type: '{name}' ('{SafeFallbackText(damageData)}')");
+                            break;
+                    }
             }
         }
 
@@ -633,18 +672,17 @@ namespace IExpectYouToDie3_bhaptics
 
             foreach (var damage in activeDamages.Values)
             {
-                if (damage.category == "Gas") UpdateGas(damage);
-                else if (damage.category == "Fire") PlayIfNotPlaying("FlameThrower");
+                if (continuousEffects.TryGetValue(damage.category, out string effect)) UpdateContinuous(damage, effect);
             }
         }
 
-        // Short gas: nonstop GasDeath (heartbeat started in AddDamage).
-        // Long gas: single GasDeath pulses that get stronger and more frequent towards the end, heartbeat for the last minute.
-        private static void UpdateGas(ActiveDamage damage)
+        // Short damage: the effect plays nonstop (short gas also starts the heartbeat in AddDamage).
+        // Long damage: single pulses that get stronger and more frequent towards the end, heartbeat for the last minute.
+        private static void UpdateContinuous(ActiveDamage damage, string effect)
         {
             if (damage.timeToDeath <= LongDamageSeconds)
             {
-                PlayIfNotPlaying("GasDeath");
+                PlayIfNotPlaying(effect);
                 return;
             }
 
@@ -656,15 +694,15 @@ namespace IExpectYouToDie3_bhaptics
             if (!damage.heartbeat && remaining <= HeartbeatLastSeconds)
             {
                 damage.heartbeat = true;
-                LogHook($"Gas '{damage.data.name}': {remaining:0} s left, starting heartbeat");
+                LogHook($"Damage '{damage.data.name}': {remaining:0} s left, starting heartbeat");
                 tactsuitVr.StartHeartBeat();
             }
 
-            if (now < damage.nextPulse || tactsuitVr.IsPlaying("GasDeath")) return;
+            if (now < damage.nextPulse || tactsuitVr.IsPlaying(effect)) return;
             float intensity = 0.2f + 0.8f * progress * progress;
-            double pause = MaxGasPulsePauseSeconds * (1.0 - progress);
-            damage.nextPulse = now.AddSeconds(pause + tactsuitVr.DurationMillis("GasDeath") / 1000.0);
-            tactsuitVr.PlaybackHaptics("GasDeath", intensity, 1.0f, false);
+            double pause = MaxPulsePauseSeconds * (1.0 - progress);
+            damage.nextPulse = now.AddSeconds(pause + tactsuitVr.DurationMillis(effect) / 1000.0);
+            tactsuitVr.PlaybackHaptics(effect, intensity, 1.0f, false);
         }
 
         #endregion
@@ -779,65 +817,6 @@ namespace IExpectYouToDie3_bhaptics
                 }
                 else LogHook($"Something entered the mouth: '{objectName}'");
             }
-        }
-
-        #endregion
-
-        #region TEMPORARY: save file debugging (remove before release)
-
-        // Logs the save path and all entries when the game loads the save, and only the changed entries on every save
-        private static readonly Dictionary<string, string> lastSaveValues = new Dictionary<string, string>();
-        private static bool savePathLogged = false;
-
-        private static void DumpSaveFile(Il2CppSG.Assets.Code.IEYTD.SaveSystem.SaveManager manager, bool onlyChanges)
-        {
-            try
-            {
-                if (!savePathLogged || !onlyChanges)
-                {
-                    MelonLogger.Msg($"[save] Save path: {manager.SavePath}");
-                    savePathLogged = true;
-                }
-                var file = manager.SaveFile;
-                if (file == null) { MelonLogger.Msg("[save] No save file loaded"); return; }
-                if (!onlyChanges) MelonLogger.Msg($"[save] Save file version {file.SaveFileVersion}, most recent slot {file.MostRecentSaveSlot}");
-
-                var slots = file.SaveSlots;
-                if (slots == null) return;
-                for (int s = 0; s < slots.Length; s++)
-                {
-                    var slot = slots[s];
-                    if (slot == null || slot.data == null) continue;
-                    if (!onlyChanges) MelonLogger.Msg($"[save] Slot {s}: {slot.data.Length} entries, new slot {slot.NewSaveSlot}");
-                    foreach (var item in slot.data)
-                    {
-                        if (item == null) continue;
-                        string key = $"{s}|{item.GUID}";
-                        string value = item.value;
-                        bool known = lastSaveValues.TryGetValue(key, out string old);
-                        lastSaveValues[key] = value;
-                        if (onlyChanges && known && old == value) continue;
-                        MelonLogger.Msg(onlyChanges && known
-                            ? $"[save] Slot {s} changed: {item.name} ({item.type}) '{old}' -> '{value}'"
-                            : $"[save] Slot {s}: {item.name} ({item.type}) = '{value}' [{item.GUID}]");
-                    }
-                }
-            }
-            catch (Exception e) { MelonLogger.Warning("[save] Could not read the save file: " + e.Message); }
-        }
-
-        [HarmonyPatch(typeof(Il2CppSG.Assets.Code.IEYTD.SaveSystem.SaveManager), "Load")]
-        public class bhaptics_TempSaveLoad
-        {
-            [HarmonyPostfix]
-            public static void Postfix(Il2CppSG.Assets.Code.IEYTD.SaveSystem.SaveManager __instance) => DumpSaveFile(__instance, false);
-        }
-
-        [HarmonyPatch(typeof(Il2CppSG.Assets.Code.IEYTD.SaveSystem.SaveManager), "Save")]
-        public class bhaptics_TempSaveSave
-        {
-            [HarmonyPostfix]
-            public static void Postfix(Il2CppSG.Assets.Code.IEYTD.SaveSystem.SaveManager __instance) => DumpSaveFile(__instance, true);
         }
 
         #endregion
